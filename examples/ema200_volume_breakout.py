@@ -82,11 +82,15 @@ def fundamentals(path, dates, symbols, max_lag=75):
 
 FUND = fundamentals(RESULTS, ci, S) == 1
 
-A = {k: x.values for k, x in dict(o=o, h=h, l=l, c=c).items()}
+A = {k: x.values for k, x in dict(o=o, h=h, l=l, c=c, ma20=c.rolling(20).mean(), ma50=c.rolling(50).mean()).items()}
 
 
-def simulate(sig, stop_px, entry="close", start="2021-01-01", end="2026-12-31", target=TARGET):
-    """One trade at a time per stock. entry='close' buys at the signal day's close, 'open' at next open."""
+def simulate(sig, stop_px, entry="close", start="2021-01-01", end="2026-12-31", target=TARGET, mode="fixed"):
+    """One trade at a time per stock. entry='close' buys at the signal day's close, 'open' at next open.
+    mode='fixed' sells at +15%. Trailing modes keep the candle-low stop until a close at +15% or more, then
+    raise the stop to breakeven and trail: 'peak10' = 10% below the highest close (hit intraday),
+    'ma20' / 'ma50' = sell at the close when it closes below the 20 / 50-day average."""
+    hold = MAXHOLD if mode == "fixed" else 250
     tr = []
     sg = sig.loc[start:end]
     off = ci.get_loc(sg.index[0])
@@ -101,24 +105,32 @@ def simulate(sig, stop_px, entry="close", start="2021-01-01", end="2026-12-31", 
             st = sv[i, jc]
             if np.isnan(e) or np.isnan(st) or st >= e:
                 continue
-            tp, ex, why = e * (1 + target), None, "open"
-            for j in range(k0 + (entry == "close"), min(k0 + MAXHOLD, len(ci))):
+            tp, ex, why, armed, peak = e * (1 + target), None, "open", False, e
+            for j in range(k0 + (entry == "close"), min(k0 + hold, len(ci))):
                 oo, hh, ll, cc = A["o"][j, jc], A["h"][j, jc], A["l"][j, jc], A["c"][j, jc]
                 if np.isnan(cc):
                     continue
+                tag = "trail" if armed else "stop"
                 if j > k0 or entry == "close":          # on the entry day itself (next-open entry) the open is ours
-                    if oo <= st: ex, why = oo, "stop"; break
-                    if oo >= tp: ex, why = oo, "target"; break
-                if ll <= st: ex, why = st, "stop"; break
-                if hh >= tp: ex, why = tp, "target"; break
+                    if oo <= st: ex, why = oo, tag; break
+                    if mode == "fixed" and oo >= tp: ex, why = oo, "target"; break
+                if ll <= st: ex, why = st, tag; break
+                if mode == "fixed":
+                    if hh >= tp: ex, why = tp, "target"; break
+                    continue
+                armed = armed or cc >= tp
+                if armed:
+                    peak = max(peak, cc)
+                    st = max(st, e, peak * 0.90 if mode == "peak10" else e)
+                    if mode in ("ma20", "ma50") and cc < A[mode][j, jc]: ex, why = cc, "trail"; break
             if ex is None:
-                j = min(k0 + MAXHOLD - 1, len(ci) - 1)
+                j = min(k0 + hold - 1, len(ci) - 1)
                 col = A["c"][k0:j + 1, jc]
                 ex = col[~np.isnan(col)][-1]
-                why = "time (120d)" if j < len(ci) - 1 else "still open"
+                why = f"time ({hold}d)" if j < len(ci) - 1 else "still open"
             ret = ex / e - 1 - COST
-            risk = (e - st) / e
-            tr.append(dict(sym=s, signal=ci[i], entry_px=round(e, 2), stop=round(st, 2), risk_pct=round(risk * 100, 1),
+            risk = (e - sv[i, jc]) / e
+            tr.append(dict(sym=s, signal=ci[i], entry_px=round(e, 2), stop=round(sv[i, jc], 2), risk_pct=round(risk * 100, 1),
                            exit=ci[j], exit_px=round(ex, 2), why=why, ret_pct=round(ret * 100, 2), R=ret / risk,
                            days=j - i, vol_x=round(volx.values[i, jc], 1), above_ema_pct=round(dist.values[i, jc] * 100, 1),
                            sector_ok=bool(SECTOR.values[i, jc]), fund_ok=bool(FUND.values[i, jc]), industry=ind.get(s)))
@@ -229,6 +241,31 @@ print(acct.to_string())
 trades[list(setups)[1]].sort_values("signal").to_csv(OUT / "trades_2026.csv", index=False)
 tab.to_csv(OUT / "summary_2026.csv", index=False)
 ytab.to_csv(OUT / "by_year.csv", index=False)
+
+# ---------- exits: fixed +15% vs trailing after +15%
+EXITS = {"fixed": "Sell at +15%", "peak10": "After +15%: trail 10% below highest close",
+         "ma20": "After +15%: sell on close below 20-day avg", "ma50": "After +15%: sell on close below 50-day avg"}
+xrows, xacc, xtrades = [], [], {}
+for mode, label in EXITS.items():
+    for name in list(setups)[:2]:
+        T = simulate(setups[name], stop_candle, "close", start="2021-01-01", mode=mode)
+        xtrades[(mode, name)] = T
+        T26 = T[T.signal >= "2026-01-01"]
+        xrows.append(dict(exit=label, setup=name[:30], period="2026", **line(name, T26), best=T26.ret_pct.max(),
+                          still_open=int((T26.why == "still open").sum())))
+        xrows.append(dict(exit=label, setup=name[:30], period="2021-26", **line(name, T), best=T.ret_pct.max(),
+                          pos_years=int((T.groupby(T.signal.dt.year).ret_pct.mean() > 0).sum())))
+        if name == list(setups)[0]:
+            for y, g in T.groupby(T.signal.dt.year):
+                xrows.append(dict(exit=label, setup="full", period=str(y), **line(name, g)))
+        eq, nt = account(T26)
+        xacc.append(dict(exit=label, setup=name[:30], ret_2026=round((eq.iloc[-1] / 500_000 - 1) * 100, 1),
+                         dd=round((eq / eq.cummax() - 1).min() * 100, 1), trades=nt))
+xtab = pd.DataFrame(xrows).drop(columns="rule")
+print(xtab.to_string())
+print(pd.DataFrame(xacc).to_string())
+xtab.to_csv(OUT / "exits_compare.csv", index=False)
+xtrades[("ma20", list(setups)[0])].query("signal >= '2026-01-01'").sort_values("signal").to_csv(OUT / "trades_2026_full_trail20.csv", index=False)
 
 # ---------- chart
 import matplotlib  # noqa: E402
