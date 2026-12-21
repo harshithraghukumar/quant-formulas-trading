@@ -80,7 +80,10 @@ def fundamentals(path, dates, symbols, max_lag=75):
     return out
 
 
-FUND = fundamentals(RESULTS, ci, S) == 1
+FUND_RAW = fundamentals(RESULTS, ci, S)
+FUND = FUND_RAW == 1
+FUND_LOOSE = FUND | FUND_RAW.isna()                     # missing results data is not held against the stock
+SECTOR_LOOSE = SECTOR | pd.DataFrame(np.repeat(ind.isna().values[None, :], len(ci), 0), index=ci, columns=S)
 
 A = {k: x.values for k, x in dict(o=o, h=h, l=l, c=c, ma20=c.rolling(20).mean(), ma50=c.rolling(50).mean()).items()}
 
@@ -266,6 +269,30 @@ print(xtab.to_string())
 print(pd.DataFrame(xacc).to_string())
 xtab.to_csv(OUT / "exits_compare.csv", index=False)
 xtrades[("ma20", list(setups)[0])].query("signal >= '2026-01-01'").sort_values("signal").to_csv(OUT / "trades_2026_full_trail20.csv", index=False)
+
+# ---------- looser rules, closer to hand-picked watchlist charts (ZENTEC, ASTRAMICRO, IDEAFORGE ...)
+near5 = (c > ema) & (l <= ema * 1.05)
+VOL2 = volx >= 2
+loose = {
+    "Loose full: 2x vol + within 5% of EMA + sector/fund (missing data allowed)": base & VOL2 & solid_green & near5 & SECTOR_LOOSE & FUND_LOOSE,
+    "Loose price/volume only: 2x vol + within 5% of EMA": base & VOL2 & solid_green & near5,
+}
+lrows = []
+for name, sig in loose.items():
+    for mode in ("fixed", "ma50"):
+        T = simulate(sig.fillna(False), stop_candle, "close", start="2021-01-01", mode=mode)
+        T26 = T[T.signal >= "2026-01-01"]
+        eq, nt = account(T26)
+        yr = T.groupby(T.signal.dt.year).ret_pct.mean().round(1).to_dict()
+        lrows.append(dict(setup=name, exit=EXITS[mode], **{f"2026_{k}": v for k, v in line(name, T26).items() if k != "rule"},
+                          avg_2021_26=line(name, T)["avg"], t_2021_26=line(name, T)["t"], trades_2021_26=len(T),
+                          acct_2026=round((eq.iloc[-1] / 500_000 - 1) * 100, 1), acct_dd=round((eq / eq.cummax() - 1).min() * 100, 1),
+                          by_year=yr))
+        if mode == "ma50" and name.startswith("Loose full"):
+            T26.sort_values("signal").to_csv(OUT / "trades_2026_loose_full_trail50.csv", index=False)
+ltab = pd.DataFrame(lrows)
+print(ltab.to_string())
+ltab.to_csv(OUT / "loose_rules.csv", index=False)
 
 # ---------- chart
 import matplotlib  # noqa: E402
